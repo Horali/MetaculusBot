@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -16,6 +17,31 @@ from bot_helpers import (
 )
 
 silence_noisy_dependencies()
+dotenv.load_dotenv()
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+for _env_key in (
+    "METACULUS_TOKEN",
+    "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "EXA_API_KEY",
+    "KEENABLE_API_KEY",
+    "ASKNEWS_CLIENT_ID",
+    "ASKNEWS_SECRET",
+    "BOT_MODEL",
+    "BOT_PARSER_MODEL",
+    "BOT_RESEARCHER",
+    "MAX_MONTHLY_USD",
+    "DRY_RUN",
+):
+    _raw_val = os.getenv(_env_key)
+    if _raw_val is not None:
+        os.environ[_env_key] = _raw_val.strip("\ufeff \t\r\n")
 
 from forecasting_tools import (
     AskNewsSearcher,
@@ -43,7 +69,6 @@ from forecasting_tools import (
 )
 from integrations.keenable_searcher import KeenableSearcher
 
-dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 # ---- Bot settings (all from env, so no code edit is needed) ----------------
@@ -802,9 +827,9 @@ if __name__ == "__main__":
             )
         )
 
-    template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
         tournament_url=TOURNAMENT_URLS.get(run_mode),
     )
+    template_bot.log_report_summary(forecast_reports)
