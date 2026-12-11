@@ -13,7 +13,7 @@ Rules: no AI attribution in commits, Conventional Commits, no secrets (use GitHu
   - `run_bot_on_tournament.yaml` run `48805857441` passed (`33121` & `minibench` have 0 open questions right now); 20-minute cron (`7,27,47 * * * *`) is active.
 
 ## Next steps
-1. Fill participation form (`https://forms.gle/aQdYMq9Pisrf1v7d8`) before Spring 2027 starts (~Jan 2027) for prize eligibility.
+1. DONE 2026-12-12: participation form submitted (no credits). Credit form reopens a few weeks before Spring 2027; free Gemini key is enough.
 2. When Spring 2027 rotates in `forecasting_tools` (~Jan 2027), update `TOURNAMENT_URLS` in `main.py`.
 3. Optional: inspect `SpryAurora-bot` test forecasts on Metaculus (`https://www.metaculus.com/accounts/profile/315851/`).
 
