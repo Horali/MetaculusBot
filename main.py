@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # ---- Bot settings (all from env, so no code edit is needed) ----------------
 # Free-only default: OpenRouter ":free" models + keyless Keenable web search.
 BOT_MODEL = os.getenv("BOT_MODEL") or "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
-PARSER_MODEL = os.getenv("BOT_PARSER_MODEL") or "openrouter/google/gemma-4-31b-it:free"
+PARSER_MODEL = os.getenv("BOT_PARSER_MODEL") or "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
 RESEARCHER = os.getenv("BOT_RESEARCHER", "keenable")
 # Monthly money cap in USD. 0 = free models only (the bot refuses to start otherwise).
 MAX_MONTHLY_USD = float(os.getenv("MAX_MONTHLY_USD") or "0")
