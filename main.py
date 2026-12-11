@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -25,6 +26,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 for _env_key in (
     "METACULUS_TOKEN",
+    "GEMINI_API_KEY",
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -36,6 +38,7 @@ for _env_key in (
     "BOT_MODEL",
     "BOT_PARSER_MODEL",
     "BOT_RESEARCHER",
+    "BOT_RPM_LIMIT",
     "MAX_MONTHLY_USD",
     "DRY_RUN",
 ):
@@ -72,25 +75,79 @@ from integrations.keenable_searcher import KeenableSearcher
 logger = logging.getLogger(__name__)
 
 # ---- Bot settings (all from env, so no code edit is needed) ----------------
-# Free-only default: OpenRouter ":free" models + keyless Keenable web search.
-BOT_MODEL = os.getenv("BOT_MODEL") or "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
-PARSER_MODEL = os.getenv("BOT_PARSER_MODEL") or "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+# Free-only default: free Google Gemini Flash-Lite (if GEMINI_API_KEY is set),
+# else OpenRouter ":free" models, plus keyless Keenable web search.
+_HAS_GEMINI_KEY = bool(os.getenv("GEMINI_API_KEY"))
+BOT_MODEL = os.getenv("BOT_MODEL") or (
+    "gemini/gemini-3.5-flash-lite"
+    if _HAS_GEMINI_KEY
+    else "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+)
+PARSER_MODEL = os.getenv("BOT_PARSER_MODEL") or (
+    "gemini/gemini-3.1-flash-lite"
+    if _HAS_GEMINI_KEY
+    else "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+)
 RESEARCHER = os.getenv("BOT_RESEARCHER", "keenable")
+BOT_RPM_LIMIT = float(os.getenv("BOT_RPM_LIMIT") or "10")
 # Monthly money cap in USD. 0 = free models only (the bot refuses to start otherwise).
 MAX_MONTHLY_USD = float(os.getenv("MAX_MONTHLY_USD") or "0")
 DRY_RUN = os.getenv("DRY_RUN", "0") == "1"  # 1 = do not post to Metaculus
 # Binary forecasts are clamped to this range (calibration guard).
 PROB_MIN, PROB_MAX = 0.03, 0.97
 
+FREE_GEMINI_MODELS = frozenset(
+    {
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-2.5-flash-lite",
+        "gemini/gemma-4-31b-it",
+        "gemini/gemma-4-26b-a4b-it",
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.6-flash",
+        "gemini/gemini-3-flash-preview",
+        "gemini/gemini-4-hydrogen",
+    }
+)
+
+
+def _is_free_model(name: str) -> bool:
+    return name.endswith(":free") or name in FREE_GEMINI_MODELS
+
 
 def enforce_cost_guard() -> None:
     """Refuse to run a paid model when the cap is $0."""
     for name in (BOT_MODEL, PARSER_MODEL):
-        if MAX_MONTHLY_USD <= 0 and not name.endswith(":free"):
+        if MAX_MONTHLY_USD <= 0 and not _is_free_model(name):
             raise SystemExit(
                 f"Cost guard: model '{name}' is not free and MAX_MONTHLY_USD=0. "
-                "Use a ':free' model or raise MAX_MONTHLY_USD."
+                "Use an OpenRouter ':free' model, an allowlisted free Gemini model, "
+                "or raise MAX_MONTHLY_USD."
             )
+
+
+class _MinIntervalLimiter:
+    """Space async calls so free-tier RPM limits are not exceeded."""
+
+    def __init__(self, requests_per_minute: float) -> None:
+        self._interval = 60.0 / requests_per_minute if requests_per_minute > 0 else 0.0
+        self._next_allowed = 0.0
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    async def wait(self) -> None:
+        if self._interval <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        async with self._lock:
+            now = time.monotonic()
+            if now < self._next_allowed:
+                await asyncio.sleep(self._next_allowed - now)
+                now = time.monotonic()
+            self._next_allowed = now + self._interval
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -172,7 +229,13 @@ class FallTemplateBot2026(ForecastBot):
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+    _structure_output_validation_samples = 1
+    _forecast_limiter = _MinIntervalLimiter(BOT_RPM_LIMIT)
+    _parser_limiter = (
+        _forecast_limiter
+        if BOT_MODEL == PARSER_MODEL
+        else _MinIntervalLimiter(BOT_RPM_LIMIT)
+    )
 
     ##################################### RESEARCH #####################################
 
@@ -285,6 +348,7 @@ class FallTemplateBot2026(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
+        await self._forecast_limiter.wait()
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
@@ -293,6 +357,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
+        await self._parser_limiter.wait()
         binary_prediction: BinaryPrediction = await structure_output(
             reasoning,
             BinaryPrediction,
@@ -367,8 +432,10 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
+        await self._forecast_limiter.wait()
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        await self._parser_limiter.wait()
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
             output_type=PredictedOptionList,
@@ -450,6 +517,7 @@ class FallTemplateBot2026(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
+        await self._forecast_limiter.wait()
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
@@ -467,6 +535,7 @@ class FallTemplateBot2026(ForecastBot):
             - Turn any values that are in scientific notation into regular numbers.
             """
         )
+        await self._parser_limiter.wait()
         percentile_list: list[Percentile] = await structure_output(
             reasoning,
             list[Percentile],
@@ -546,6 +615,7 @@ class FallTemplateBot2026(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
+        await self._forecast_limiter.wait()
         reasoning = await self.get_llm("default", "llm").invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
@@ -559,6 +629,7 @@ class FallTemplateBot2026(ForecastBot):
             - If percentiles are not explicitly given (e.g. only a single value is given) please don't return a parsed output, but rather indicate that the answer is not explicitly given in the text.
             """
         )
+        await self._parser_limiter.wait()
         date_percentile_list: list[DatePercentile] = await structure_output(
             reasoning,
             list[DatePercentile],
@@ -768,14 +839,14 @@ if __name__ == "__main__":
         extra_metadata_in_explanation=True,
         llms={
             "default": GeneralLlm(
-                model=BOT_MODEL, temperature=0.3, timeout=180, allowed_tries=3
+                model=BOT_MODEL, temperature=0.3, timeout=180, allowed_tries=4
             ),
             "summarizer": GeneralLlm(
-                model=PARSER_MODEL, temperature=0, timeout=180, allowed_tries=3
+                model=PARSER_MODEL, temperature=0, timeout=180, allowed_tries=4
             ),
             "researcher": RESEARCHER,
             "parser": GeneralLlm(
-                model=PARSER_MODEL, temperature=0, timeout=180, allowed_tries=3
+                model=PARSER_MODEL, temperature=0, timeout=180, allowed_tries=4
             ),
         },
     )
